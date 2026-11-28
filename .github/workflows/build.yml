@@ -1,34 +1,34 @@
-name: C+ Build
+name: Video Editor Build
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            os: ubuntu-latest
+          - platform: windows
+            os: windows-latest
+          - platform: macos
+            os: macos-latest
+          - platform: linux
+            os: ubuntu-latest
+
+    runs-on: ${{ matrix.os }}
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            cmake \
-            libsdl2-dev \
-            libsdl2-ttf-dev
-
-      - name: Configure CMake
-        run: |
-          cmake -S . -B build \
-            -DCMAKE_CXX_STANDARD=17 \
-            -DUSE_SDL_TTF=ON
-
-      - name: Build C+
-        run: cmake --build build --parallel 2
+          sudo apt-get install -y build-essential cmake libs
