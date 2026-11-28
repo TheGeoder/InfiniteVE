@@ -1,9 +1,14 @@
 name: Video Editor Build
 
 on:
-  workflow_dispatch:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -31,4 +36,74 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake libs
+          sudo apt-get install -y \
+            build-essential cmake ninja-build \
+            libsdl2-dev libsdl2-ttf-dev zip
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install cmake ninja sdl2 sdl2_ttf
+
+      - name: Install Windows dependencies
+        if: runner.os == 'Windows'
+        run: |
+          choco install cmake ninja --yes
+
+      - name: Configure CMake
+        if: matrix.platform != 'android'
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Configure Android
+        if: matrix.platform == 'android'
+        run: |
+          echo "Android requires an Android NDK toolchain."
+          echo "Configure Android after setting up the NDK."
+
+      - name: Build
+        if: matrix.platform != 'android'
+        run: cmake --build build --config Release --parallel 2
+
+      - name: Collect outputs
+        if: matrix.platform != 'android'
+        shell: bash
+        run: |
+          mkdir -p output/${{ matrix.platform }}
+          find build -type f \( \
+            -name "*.exe" -o \
+            -name "*.dll" -o \
+            -name "*.dylib" -o \
+            -name "*.out" -o \
+            -name "*.so" \
+          \) -exec cp {} output/${{ matrix.platform }}/ \;
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-editor-${{ matrix.platform }}
+          path: output/${{ matrix.platform }}/
+          if-no-files-found: error
+
+  package:
+    name: Package Video Editor
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: package/
+
+      - name: Create ZIP
+        run: |
+          cd package
+          zip -r ../VideoEditor.zip .
+
+      - name: Upload ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: VideoEditor-Complete
+          path: VideoEditor.zip
