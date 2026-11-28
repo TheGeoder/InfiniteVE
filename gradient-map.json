@@ -1,0 +1,26 @@
+{
+  "id": "gradient-map",
+  "name": "Gradient Map",
+  "category": "Color",
+  "parameters": {
+    "gradient": {
+      "type": "gradient",
+      "default": [
+        {
+          "position": 0.0,
+          "color": "#000000"
+        },
+        {
+          "position": 1.0,
+          "color": "#FFFFFF"
+        }
+      ]
+    },
+    "opacity": {
+      "type": "float",
+      "default": 1.0,
+      "min": 0.0,
+      "max": 1.0
+    }
+  }
+}
