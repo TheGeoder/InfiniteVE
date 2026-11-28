@@ -1,0 +1,17 @@
+{
+  "id": "pitch-shift",
+  "name": "Pitch Shift",
+  "category": "Audio",
+  "parameters": {
+    "semitones": {
+      "type": "float",
+      "default": 0.0,
+      "min": -24.0,
+      "max": 24.0
+    },
+    "preserve_tempo": {
+      "type": "boolean",
+      "default": true
+    }
+  }
+}
