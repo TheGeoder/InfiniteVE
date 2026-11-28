@@ -1,0 +1,13 @@
+{
+  "id": "hue-shift",
+  "name": "Hue Shift",
+  "category": "Color",
+  "parameters": {
+    "hue": {
+      "type": "float",
+      "default": 0.0,
+      "min": -180.0,
+      "max": 180.0
+    }
+  }
+}
