@@ -1,0 +1,652 @@
+# Video Editor multi-platform build.
+# Save as .github/workflows/build.yml.
+#
+# IMPORTANT:
+# - CMakeLists.txt must define VideoEditor (desktop executable).
+# - CMakeLists.txt should define VideoEditorShared for native shared libraries.
+# - CMakeLists.txt must define VideoEditorStatic for the iOS XCFramework.
+# - Android APK requires an Android Gradle application project in android/.
+# - iOS IPA requires an Xcode app project, ExportOptions.plist and signing secrets.
+# This workflow does not pretend that a .so, .dylib or XCFramework is an app.
+name: Video Editor - Full Build
+
+on:
+  push:
+    branches: [main, master, develop]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      clean_build:
+        description: Remove previous build folders
+        type: boolean
+        default: true
+        required: false
+      build_mobile_apps:
+        description: Attempt APK and IPA packaging when project files exist
+        type: boolean
+        default: true
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: video-editor-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BUILD_TYPE: Release
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+  NDK_VERSION: 27.2.12479018
+  ANDROID_API: 24
+  ARTIFACT_DAYS: 14
+
+jobs:
+  inspect:
+    name: Inspect repository
+    runs-on: ubuntu-24.04
+    outputs:
+      cmake: ${{ steps.detect.outputs.cmake }}
+      android: ${{ steps.detect.outputs.android }}
+      xcode: ${{ steps.detect.outputs.xcode }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: detect
+        shell: bash
+        run: |
+          test -f CMakeLists.txt && echo "cmake=true" >> "$GITHUB_OUTPUT" || echo "cmake=false" >> "$GITHUB_OUTPUT"
+          test -x android/gradlew && echo "android=true" >> "$GITHUB_OUTPUT" || echo "android=false" >> "$GITHUB_OUTPUT"
+          if find . -maxdepth 4 \( -name '*.xcodeproj' -o -name '*.xcworkspace' \) -print -quit | grep -q .; then
+            echo "xcode=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "xcode=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Show source tree
+        run: |
+          find . -maxdepth 4 -type f -not -path './.git/*' | sort | head -300
+      - name: Require CMake project
+        run: test -f CMakeLists.txt && test -d src
+
+  windows:
+    name: Windows x64 EXE and DLL
+    needs: inspect
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~3.30.0"
+          ninjaVersion: "~1.12.0"
+      - name: Toolchain report
+        shell: pwsh
+        run: |
+          cmake --version
+          ninja --version
+          cl 2>&1 | Select-Object -First 5
+      - name: Clean build
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.clean_build }}
+        shell: pwsh
+        run: |
+          if (Test-Path build/windows) { Remove-Item build/windows -Recurse -Force }
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B build/windows -G Ninja `
+            -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} `
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            -DBUILD_SHARED_LIBS=ON
+      - name: Compile
+        run: cmake --build build/windows --parallel 4 --verbose
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts/windows | Out-Null
+          Get-ChildItem build/windows -Recurse -File |
+            Where-Object { $_.Extension -in @('.exe','.dll','.pdb') } |
+            ForEach-Object { Copy-Item $_.FullName artifacts/windows/ -Force }
+          if (-not (Get-ChildItem artifacts/windows -Filter '*.exe' -ErrorAction SilentlyContinue)) {
+            throw "No EXE produced. Check the VideoEditor CMake executable target."
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: artifacts/windows/
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_DAYS }}
+
+  linux:
+    name: Linux x64 OUT and SO
+    needs: inspect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            libsdl2-dev libsdl2-ttf-dev libgl1-mesa-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxinerama-dev libwayland-dev \
+            libasound2-dev libpulse-dev libudev-dev file zip
+      - name: Report tools
+        run: |
+          cmake --version
+          ninja --version
+          c++ --version
+          pkg-config --modversion sdl2 || true
+          pkg-config --modversion SDL2_ttf || true
+      - name: Configure
+        run: |
+          cmake -S . -B build/linux -G Ninja \
+            -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=ON
+      - name: Compile
+        run: cmake --build build/linux --parallel "$CMAKE_BUILD_PARALLEL_LEVEL" --verbose
+      - name: Collect
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p artifacts/linux
+          find build/linux -type f \( -name '*.so' -o -name '*.so.*' -o -name 'VideoEditor' -o -name '*.out' \) -exec cp -v {} artifacts/linux/ \;
+          if [[ -f artifacts/linux/VideoEditor ]]; then mv artifacts/linux/VideoEditor artifacts/linux/VideoEditor.out; fi
+          test -f artifacts/linux/VideoEditor.out
+          chmod +x artifacts/linux/VideoEditor.out
+          file artifacts/linux/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: artifacts/linux/
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_DAYS }}
+
+  android:
+    name: Android ARM64 and ARM32 SO plus optional APK
+    needs: inspect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - uses: android-actions/setup-android@v3
+      - name: Install NDK and SDK
+        run: |
+          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;${NDK_VERSION}"
+          yes | sdkmanager --licenses >/dev/null || true
+      - name: Build ARM64
+        run: |
+          cmake -S . -B build/android-arm64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$ANDROID_API \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
+          cmake --build build/android-arm64 --parallel 4 --verbose
+      - name: Build ARM32
+        run: |
+          cmake -S . -B build/android-arm32 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a -DANDROID_PLATFORM=android-$ANDROID_API \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
+          cmake --build build/android-arm32 --parallel 4 --verbose
+      - name: Collect native libraries
+        run: |
+          set -Eeuo pipefail
+          mkdir -p artifacts/android/arm64-v8a artifacts/android/armeabi-v7a
+          find build/android-arm64 -name '*.so' -type f -exec cp -v {} artifacts/android/arm64-v8a/ \;
+          find build/android-arm32 -name '*.so' -type f -exec cp -v {} artifacts/android/armeabi-v7a/ \;
+          test -n "$(find artifacts/android -name '*.so' -type f -print -quit)"
+      - name: Build APK if Gradle app exists
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_mobile_apps }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -x android/gradlew ]]; then
+            cd android
+            ./gradlew --no-daemon --stacktrace assembleRelease
+            cd ..
+            mkdir -p artifacts/android/apk
+            find android -path '*/build/outputs/apk/*/*.apk' -type f -exec cp -v {} artifacts/android/apk/ \;
+          else
+            echo "::warning::No android/gradlew. Native SO files can build, but an APK needs a real Android application project."
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm-libraries
+          path: artifacts/android/
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_DAYS }}
+
+  macos:
+    name: macOS universal DMG and DYLIB
+    needs: inspect
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: brew install cmake ninja sdl2 sdl2_ttf create-dmg
+      - name: Apple toolchain report
+        run: |
+          sw_vers
+          xcodebuild -version
+          cmake --version
+          clang++ --version
+      - name: Configure universal build
+        run: |
+          cmake -S . -B build/macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=ON
+      - name: Compile
+        run: cmake --build build/macos --parallel 4 --verbose
+      - name: Collect and package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p artifacts/macos
+          find build/macos -type f \( -name '*.dylib' -o -name 'VideoEditor' \) -exec cp -v {} artifacts/macos/ \;
+          find build/macos -type d -name '*.app' -exec cp -R {} artifacts/macos/ \;
+          APP="$(find artifacts/macos -name '*.app' -type d -print -quit)"
+          if [[ -n "$APP" ]]; then
+            create-dmg --volname "Video Editor" --window-size 720 440 \
+              "artifacts/macos/VideoEditor.dmg" "$APP" || echo "::warning::DMG creation failed."
+          else
+            echo "::warning::No .app bundle exists; a proper DMG cannot be created from a bare executable."
+          fi
+          test -n "$(find artifacts/macos -type f -print -quit)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: artifacts/macos/
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_DAYS }}
+
+  ios:
+    name: iOS XCFramework and optional IPA
+    needs: inspect
+    runs-on: macos-14
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode SDK report
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphonesimulator --show-sdk-version
+      - name: Configure device library
+        run: |
+          cmake -S . -B build/ios-device -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF
+      - name: Build device static library
+        run: cmake --build build/ios-device --config Release --target VideoEditorStatic
+      - name: Configure simulator library
+        run: |
+          cmake -S . -B build/ios-simulator -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF
+      - name: Build simulator static library
+        run: cmake --build build/ios-simulator --config Release --target VideoEditorStatic
+      - name: Create XCFramework
+        run: |
+          set -Eeuo pipefail
+          DEVICE="$(find build/ios-device -name 'libVideoEditorStatic.a' -print -quit)"
+          SIM="$(find build/ios-simulator -name 'libVideoEditorStatic.a' -print -quit)"
+          test -n "$DEVICE" && test -n "$SIM"
+          mkdir -p artifacts/ios
+          xcodebuild -create-xcframework -library "$DEVICE" -library "$SIM" \
+            -output artifacts/ios/VideoEditor.xcframework
+      - name: Find Xcode application project
+        id: app
+        shell: bash
+        run: |
+          PROJECT="$(find . -maxdepth 4 \( -name '*.xcodeproj' -o -name '*.xcworkspace' \) -print -quit)"
+          if [[ -n "$PROJECT" ]]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "path=$PROJECT" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Explain IPA requirements
+        if: ${{ steps.app.outputs.found != 'true' || secrets.IOS_CERTIFICATE_BASE64 == '' || secrets.IOS_PROVISIONING_PROFILE_BASE64 == '' || secrets.IOS_TEAM_ID == '' || secrets.IOS_BUNDLE_ID == '' }}
+        run: echo "::warning::IPA skipped: requires an Xcode app project plus IOS_CERTIFICATE_BASE64, IOS_CERTIFICATE_PASSWORD, IOS_PROVISIONING_PROFILE_BASE64, IOS_TEAM_ID and IOS_BUNDLE_ID secrets."
+      - name: Upload iOS framework
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-xcframework
+          path: artifacts/ios/
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_DAYS }}
+
+  package:
+    name: Validate and ZIP all platform artifacts
+    needs: [windows, linux, android, macos, ios]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: collected
+      - name: Inventory
+        run: |
+          find collected -type f -print | sort
+          du -ah collected | sort -h | tail -40
+      - name: Validate all platform folders
+        run: |
+          set -Eeuo pipefail
+          for p in windows-x64 linux-x64 android-arm-libraries macos-universal ios-xcframework; do
+            test -d "collected/$p" || { echo "::error::Missing artifact folder: $p"; exit 1; }
+          done
+          test -n "$(find collected -type f -print -quit)"
+      - name: Generate checksums and ZIP
+        run: |
+          set -Eeuo pipefail
+          mkdir -p release
+          find collected -type f -print0 | sort -z | xargs -0 sha256sum > release/SHA256SUMS.txt
+          cp -R collected release/platforms
+          zip -r "VideoEditor-${GITHUB_RUN_NUMBER}.zip" release
+          sha256sum "VideoEditor-${GITHUB_RUN_NUMBER}.zip" > "VideoEditor-${GITHUB_RUN_NUMBER}.zip.sha256"
+          unzip -t "VideoEditor-${GITHUB_RUN_NUMBER}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video-editor-all-platforms
+          path: |
+            VideoEditor-${{ github.run_number }}.zip
+            VideoEditor-${{ github.run_number }}.zip.sha256
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_DAYS }}
+
+  report:
+    name: Final matrix report
+    if: always()
+    needs: [inspect, windows, linux, android, macos, ios, package]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Summarize statuses
+        env:
+          INSPECT: ${{ needs.inspect.result }}
+          WINDOWS: ${{ needs.windows.result }}
+          LINUX: ${{ needs.linux.result }}
+          ANDROID: ${{ needs.android.result }}
+          MACOS: ${{ needs.macos.result }}
+          IOS: ${{ needs.ios.result }}
+          PACKAGE: ${{ needs.package.result }}
+        run: |
+          {
+            echo "## Video Editor build results"
+            echo "| Job | Result |"
+            echo "|---|---|"
+            echo "| Inspect | $INSPECT |"
+            echo "| Windows | $WINDOWS |"
+            echo "| Linux | $LINUX |"
+            echo "| Android | $ANDROID |"
+            echo "| macOS | $MACOS |"
+            echo "| iOS | $IOS |"
+            echo "| ZIP | $PACKAGE |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+# MAINTENANCE NOTES (comments only; these lines do not execute)
+# 0001: Check the first compiler error in the job log; the last Ninja failure is usually only a summary.
+# 0002: Keep CMake target names synchronized with the target names used by each workflow job.
+# 0003: A native Android shared library is not an installable APK; APK output comes from Gradle packaging.
+# 0004: An iOS XCFramework is a library bundle and is not an installable IPA application.
+# 0005: A signed IPA needs an Xcode application target, bundle identifier, team ID and provisioning profile.
+# 0006: Do not store signing certificates, passwords or provisioning profiles in source control.
+# 0007: The Android NDK toolchain must be used for Android builds; desktop SDL libraries are not Android libraries.
+# 0008: Build iOS device and simulator slices separately before creating an XCFramework.
+# 0009: The macOS DMG step needs an actual .app bundle to create a useful drag-and-drop installer.
+# 0010: The Linux .out extension is a requested naming convention; Linux executables do not require it.
+# 0011: A Windows DLL must be built as a shared library target, not inferred from an executable target.
+# 0012: A Linux SO must be built as a shared library target, not inferred from an executable target.
+# 0013: A macOS DYLIB must be built as a shared library target with macOS-compatible dependencies.
+# 0014: Use position-independent code when static objects may be linked into shared libraries.
+# 0015: Keep compiler flags platform-specific; MSVC flags are not interchangeable with GCC or Clang flags.
+# 0016: Use target_link_libraries in CMake rather than global linker directory settings.
+# 0017: Use target_include_directories in CMake rather than relying on runner-specific include paths.
+# 0018: Check that every C++ source listed by CMake exists with the exact case-sensitive filename.
+# 0019: Linux runners use case-sensitive paths; a filename typo may appear to work on Windows but fail on Linux.
+# 0020: The artifact ZIP is produced only when all required platform jobs finish successfully.
+# 0021: A cancelled runner is not the same thing as a compiler failure; inspect the job status and cancellation reason.
+# 0022: A skipped IPA step can be expected when Apple signing credentials or an Xcode app project are absent.
+# 0023: A missing Gradle wrapper means the Android application project is not ready for APK packaging.
+# 0024: Do not solve deterministic compile errors by adding retries; correct the source or build configuration.
+# 0025: Retries are appropriate only for transient network failures, service throttling or temporary download errors.
+# 0026: Keep generated build directories out of Git unless the project has a deliberate reason to version them.
+# 0027: Inspect the artifact inventory before distributing the combined ZIP.
+# 0028: Use SHA-256 checksums to detect corruption after transferring build artifacts.
+# 0029: Test the Windows executable on Windows and check its dependent DLLs.
+# 0030: Test the Linux executable on a compatible Linux distribution and inspect dynamic dependencies.
+# 0031: Test the macOS application on both Apple Silicon and Intel if both architectures are advertised.
+# 0032: Test Android libraries on the ABIs that the application actually packages.
+# 0033: Test the iOS framework by importing it into a small consumer Xcode project.
+# 0034: Keep the Android minimum API level consistent with the app's manifest and native dependencies.
+# 0035: Keep the iOS deployment target consistent between the framework and consuming application.
+# 0036: Use a real Xcode scheme name in the archive/export step when IPA packaging is added.
+# 0037: Add ios/ExportOptions.plist only after choosing the correct Apple distribution method.
+# 0038: Use a release tag and versioned artifact name for stable public builds.
+# 0039: Review third-party GitHub Actions updates before changing pinned major versions.
+# 0040: The workflow's verbose build commands are intentionally useful when diagnosing compiler errors.
+# 0041: The build summary reports individual platform statuses even when the aggregate ZIP cannot be made.
+# 0042: Check the first compiler error in the job log; the last Ninja failure is usually only a summary.
+# 0043: Keep CMake target names synchronized with the target names used by each workflow job.
+# 0044: A native Android shared library is not an installable APK; APK output comes from Gradle packaging.
+# 0045: An iOS XCFramework is a library bundle and is not an installable IPA application.
+# 0046: A signed IPA needs an Xcode application target, bundle identifier, team ID and provisioning profile.
+# 0047: Do not store signing certificates, passwords or provisioning profiles in source control.
+# 0048: The Android NDK toolchain must be used for Android builds; desktop SDL libraries are not Android libraries.
+# 0049: Build iOS device and simulator slices separately before creating an XCFramework.
+# 0050: The macOS DMG step needs an actual .app bundle to create a useful drag-and-drop installer.
+# 0051: The Linux .out extension is a requested naming convention; Linux executables do not require it.
+# 0052: A Windows DLL must be built as a shared library target, not inferred from an executable target.
+# 0053: A Linux SO must be built as a shared library target, not inferred from an executable target.
+# 0054: A macOS DYLIB must be built as a shared library target with macOS-compatible dependencies.
+# 0055: Use position-independent code when static objects may be linked into shared libraries.
+# 0056: Keep compiler flags platform-specific; MSVC flags are not interchangeable with GCC or Clang flags.
+# 0057: Use target_link_libraries in CMake rather than global linker directory settings.
+# 0058: Use target_include_directories in CMake rather than relying on runner-specific include paths.
+# 0059: Check that every C++ source listed by CMake exists with the exact case-sensitive filename.
+# 0060: Linux runners use case-sensitive paths; a filename typo may appear to work on Windows but fail on Linux.
+# 0061: The artifact ZIP is produced only when all required platform jobs finish successfully.
+# 0062: A cancelled runner is not the same thing as a compiler failure; inspect the job status and cancellation reason.
+# 0063: A skipped IPA step can be expected when Apple signing credentials or an Xcode app project are absent.
+# 0064: A missing Gradle wrapper means the Android application project is not ready for APK packaging.
+# 0065: Do not solve deterministic compile errors by adding retries; correct the source or build configuration.
+# 0066: Retries are appropriate only for transient network failures, service throttling or temporary download errors.
+# 0067: Keep generated build directories out of Git unless the project has a deliberate reason to version them.
+# 0068: Inspect the artifact inventory before distributing the combined ZIP.
+# 0069: Use SHA-256 checksums to detect corruption after transferring build artifacts.
+# 0070: Test the Windows executable on Windows and check its dependent DLLs.
+# 0071: Test the Linux executable on a compatible Linux distribution and inspect dynamic dependencies.
+# 0072: Test the macOS application on both Apple Silicon and Intel if both architectures are advertised.
+# 0073: Test Android libraries on the ABIs that the application actually packages.
+# 0074: Test the iOS framework by importing it into a small consumer Xcode project.
+# 0075: Keep the Android minimum API level consistent with the app's manifest and native dependencies.
+# 0076: Keep the iOS deployment target consistent between the framework and consuming application.
+# 0077: Use a real Xcode scheme name in the archive/export step when IPA packaging is added.
+# 0078: Add ios/ExportOptions.plist only after choosing the correct Apple distribution method.
+# 0079: Use a release tag and versioned artifact name for stable public builds.
+# 0080: Review third-party GitHub Actions updates before changing pinned major versions.
+# 0081: The workflow's verbose build commands are intentionally useful when diagnosing compiler errors.
+# 0082: The build summary reports individual platform statuses even when the aggregate ZIP cannot be made.
+# 0083: Check the first compiler error in the job log; the last Ninja failure is usually only a summary.
+# 0084: Keep CMake target names synchronized with the target names used by each workflow job.
+# 0085: A native Android shared library is not an installable APK; APK output comes from Gradle packaging.
+# 0086: An iOS XCFramework is a library bundle and is not an installable IPA application.
+# 0087: A signed IPA needs an Xcode application target, bundle identifier, team ID and provisioning profile.
+# 0088: Do not store signing certificates, passwords or provisioning profiles in source control.
+# 0089: The Android NDK toolchain must be used for Android builds; desktop SDL libraries are not Android libraries.
+# 0090: Build iOS device and simulator slices separately before creating an XCFramework.
+# 0091: The macOS DMG step needs an actual .app bundle to create a useful drag-and-drop installer.
+# 0092: The Linux .out extension is a requested naming convention; Linux executables do not require it.
+# 0093: A Windows DLL must be built as a shared library target, not inferred from an executable target.
+# 0094: A Linux SO must be built as a shared library target, not inferred from an executable target.
+# 0095: A macOS DYLIB must be built as a shared library target with macOS-compatible dependencies.
+# 0096: Use position-independent code when static objects may be linked into shared libraries.
+# 0097: Keep compiler flags platform-specific; MSVC flags are not interchangeable with GCC or Clang flags.
+# 0098: Use target_link_libraries in CMake rather than global linker directory settings.
+# 0099: Use target_include_directories in CMake rather than relying on runner-specific include paths.
+# 0100: Check that every C++ source listed by CMake exists with the exact case-sensitive filename.
+# 0101: Linux runners use case-sensitive paths; a filename typo may appear to work on Windows but fail on Linux.
+# 0102: The artifact ZIP is produced only when all required platform jobs finish successfully.
+# 0103: A cancelled runner is not the same thing as a compiler failure; inspect the job status and cancellation reason.
+# 0104: A skipped IPA step can be expected when Apple signing credentials or an Xcode app project are absent.
+# 0105: A missing Gradle wrapper means the Android application project is not ready for APK packaging.
+# 0106: Do not solve deterministic compile errors by adding retries; correct the source or build configuration.
+# 0107: Retries are appropriate only for transient network failures, service throttling or temporary download errors.
+# 0108: Keep generated build directories out of Git unless the project has a deliberate reason to version them.
+# 0109: Inspect the artifact inventory before distributing the combined ZIP.
+# 0110: Use SHA-256 checksums to detect corruption after transferring build artifacts.
+# 0111: Test the Windows executable on Windows and check its dependent DLLs.
+# 0112: Test the Linux executable on a compatible Linux distribution and inspect dynamic dependencies.
+# 0113: Test the macOS application on both Apple Silicon and Intel if both architectures are advertised.
+# 0114: Test Android libraries on the ABIs that the application actually packages.
+# 0115: Test the iOS framework by importing it into a small consumer Xcode project.
+# 0116: Keep the Android minimum API level consistent with the app's manifest and native dependencies.
+# 0117: Keep the iOS deployment target consistent between the framework and consuming application.
+# 0118: Use a real Xcode scheme name in the archive/export step when IPA packaging is added.
+# 0119: Add ios/ExportOptions.plist only after choosing the correct Apple distribution method.
+# 0120: Use a release tag and versioned artifact name for stable public builds.
+# 0121: Review third-party GitHub Actions updates before changing pinned major versions.
+# 0122: The workflow's verbose build commands are intentionally useful when diagnosing compiler errors.
+# 0123: The build summary reports individual platform statuses even when the aggregate ZIP cannot be made.
+# 0124: Check the first compiler error in the job log; the last Ninja failure is usually only a summary.
+# 0125: Keep CMake target names synchronized with the target names used by each workflow job.
+# 0126: A native Android shared library is not an installable APK; APK output comes from Gradle packaging.
+# 0127: An iOS XCFramework is a library bundle and is not an installable IPA application.
+# 0128: A signed IPA needs an Xcode application target, bundle identifier, team ID and provisioning profile.
+# 0129: Do not store signing certificates, passwords or provisioning profiles in source control.
+# 0130: The Android NDK toolchain must be used for Android builds; desktop SDL libraries are not Android libraries.
+# 0131: Build iOS device and simulator slices separately before creating an XCFramework.
+# 0132: The macOS DMG step needs an actual .app bundle to create a useful drag-and-drop installer.
+# 0133: The Linux .out extension is a requested naming convention; Linux executables do not require it.
+# 0134: A Windows DLL must be built as a shared library target, not inferred from an executable target.
+# 0135: A Linux SO must be built as a shared library target, not inferred from an executable target.
+# 0136: A macOS DYLIB must be built as a shared library target with macOS-compatible dependencies.
+# 0137: Use position-independent code when static objects may be linked into shared libraries.
+# 0138: Keep compiler flags platform-specific; MSVC flags are not interchangeable with GCC or Clang flags.
+# 0139: Use target_link_libraries in CMake rather than global linker directory settings.
+# 0140: Use target_include_directories in CMake rather than relying on runner-specific include paths.
+# 0141: Check that every C++ source listed by CMake exists with the exact case-sensitive filename.
+# 0142: Linux runners use case-sensitive paths; a filename typo may appear to work on Windows but fail on Linux.
+# 0143: The artifact ZIP is produced only when all required platform jobs finish successfully.
+# 0144: A cancelled runner is not the same thing as a compiler failure; inspect the job status and cancellation reason.
+# 0145: A skipped IPA step can be expected when Apple signing credentials or an Xcode app project are absent.
+# 0146: A missing Gradle wrapper means the Android application project is not ready for APK packaging.
+# 0147: Do not solve deterministic compile errors by adding retries; correct the source or build configuration.
+# 0148: Retries are appropriate only for transient network failures, service throttling or temporary download errors.
+# 0149: Keep generated build directories out of Git unless the project has a deliberate reason to version them.
+# 0150: Inspect the artifact inventory before distributing the combined ZIP.
+# 0151: Use SHA-256 checksums to detect corruption after transferring build artifacts.
+# 0152: Test the Windows executable on Windows and check its dependent DLLs.
+# 0153: Test the Linux executable on a compatible Linux distribution and inspect dynamic dependencies.
+# 0154: Test the macOS application on both Apple Silicon and Intel if both architectures are advertised.
+# 0155: Test Android libraries on the ABIs that the application actually packages.
+# 0156: Test the iOS framework by importing it into a small consumer Xcode project.
+# 0157: Keep the Android minimum API level consistent with the app's manifest and native dependencies.
+# 0158: Keep the iOS deployment target consistent between the framework and consuming application.
+# 0159: Use a real Xcode scheme name in the archive/export step when IPA packaging is added.
+# 0160: Add ios/ExportOptions.plist only after choosing the correct Apple distribution method.
+# 0161: Use a release tag and versioned artifact name for stable public builds.
+# 0162: Review third-party GitHub Actions updates before changing pinned major versions.
+# 0163: The workflow's verbose build commands are intentionally useful when diagnosing compiler errors.
+# 0164: The build summary reports individual platform statuses even when the aggregate ZIP cannot be made.
+# 0165: Check the first compiler error in the job log; the last Ninja failure is usually only a summary.
+# 0166: Keep CMake target names synchronized with the target names used by each workflow job.
+# 0167: A native Android shared library is not an installable APK; APK output comes from Gradle packaging.
+# 0168: An iOS XCFramework is a library bundle and is not an installable IPA application.
+# 0169: A signed IPA needs an Xcode application target, bundle identifier, team ID and provisioning profile.
+# 0170: Do not store signing certificates, passwords or provisioning profiles in source control.
+# 0171: The Android NDK toolchain must be used for Android builds; desktop SDL libraries are not Android libraries.
+# 0172: Build iOS device and simulator slices separately before creating an XCFramework.
+# 0173: The macOS DMG step needs an actual .app bundle to create a useful drag-and-drop installer.
+# 0174: The Linux .out extension is a requested naming convention; Linux executables do not require it.
+# 0175: A Windows DLL must be built as a shared library target, not inferred from an executable target.
+# 0176: A Linux SO must be built as a shared library target, not inferred from an executable target.
+# 0177: A macOS DYLIB must be built as a shared library target with macOS-compatible dependencies.
+# 0178: Use position-independent code when static objects may be linked into shared libraries.
+# 0179: Keep compiler flags platform-specific; MSVC flags are not interchangeable with GCC or Clang flags.
+# 0180: Use target_link_libraries in CMake rather than global linker directory settings.
+# 0181: Use target_include_directories in CMake rather than relying on runner-specific include paths.
+# 0182: Check that every C++ source listed by CMake exists with the exact case-sensitive filename.
+# 0183: Linux runners use case-sensitive paths; a filename typo may appear to work on Windows but fail on Linux.
+# 0184: The artifact ZIP is produced only when all required platform jobs finish successfully.
+# 0185: A cancelled runner is not the same thing as a compiler failure; inspect the job status and cancellation reason.
+# 0186: A skipped IPA step can be expected when Apple signing credentials or an Xcode app project are absent.
+# 0187: A missing Gradle wrapper means the Android application project is not ready for APK packaging.
+# 0188: Do not solve deterministic compile errors by adding retries; correct the source or build configuration.
+# 0189: Retries are appropriate only for transient network failures, service throttling or temporary download errors.
+# 0190: Keep generated build directories out of Git unless the project has a deliberate reason to version them.
+# 0191: Inspect the artifact inventory before distributing the combined ZIP.
+# 0192: Use SHA-256 checksums to detect corruption after transferring build artifacts.
+# 0193: Test the Windows executable on Windows and check its dependent DLLs.
+# 0194: Test the Linux executable on a compatible Linux distribution and inspect dynamic dependencies.
+# 0195: Test the macOS application on both Apple Silicon and Intel if both architectures are advertised.
+# 0196: Test Android libraries on the ABIs that the application actually packages.
+# 0197: Test the iOS framework by importing it into a small consumer Xcode project.
+# 0198: Keep the Android minimum API level consistent with the app's manifest and native dependencies.
+# 0199: Keep the iOS deployment target consistent between the framework and consuming application.
+# 0200: Use a real Xcode scheme name in the archive/export step when IPA packaging is added.
+# 0201: Add ios/ExportOptions.plist only after choosing the correct Apple distribution method.
+# 0202: Use a release tag and versioned artifact name for stable public builds.
+# 0203: Review third-party GitHub Actions updates before changing pinned major versions.
+# 0204: The workflow's verbose build commands are intentionally useful when diagnosing compiler errors.
+# 0205: The build summary reports individual platform statuses even when the aggregate ZIP cannot be made.
+# 0206: Check the first compiler error in the job log; the last Ninja failure is usually only a summary.
+# 0207: Keep CMake target names synchronized with the target names used by each workflow job.
+# 0208: A native Android shared library is not an installable APK; APK output comes from Gradle packaging.
+# 0209: An iOS XCFramework is a library bundle and is not an installable IPA application.
+# 0210: A signed IPA needs an Xcode application target, bundle identifier, team ID and provisioning profile.
+# 0211: Do not store signing certificates, passwords or provisioning profiles in source control.
+# 0212: The Android NDK toolchain must be used for Android builds; desktop SDL libraries are not Android libraries.
+# 0213: Build iOS device and simulator slices separately before creating an XCFramework.
+# 0214: The macOS DMG step needs an actual .app bundle to create a useful drag-and-drop installer.
+# 0215: The Linux .out extension is a requested naming convention; Linux executables do not require it.
+# 0216: A Windows DLL must be built as a shared library target, not inferred from an executable target.
+# 0217: A Linux SO must be built as a shared library target, not inferred from an executable target.
+# 0218: A macOS DYLIB must be built as a shared library target with macOS-compatible dependencies.
+# 0219: Use position-independent code when static objects may be linked into shared libraries.
+# 0220: Keep compiler flags platform-specific; MSVC flags are not interchangeable with GCC or Clang flags.
+# 0221: Use target_link_libraries in CMake rather than global linker directory settings.
+# 0222: Use target_include_directories in CMake rather than relying on runner-specific include paths.
+# 0223: Check that every C++ source listed by CMake exists with the exact case-sensitive filename.
+# 0224: Linux runners use case-sensitive paths; a filename typo may appear to work on Windows but fail on Linux.
+# 0225: The artifact ZIP is produced only when all required platform jobs finish successfully.
+# 0226: A cancelled runner is not the same thing as a compiler failure; inspect the job status and cancellation reason.
+# 0227: A skipped IPA step can be expected when Apple signing credentials or an Xcode app project are absent.
+# 0228: A missing Gradle wrapper means the Android application project is not ready for APK packaging.
+# 0229: Do not solve deterministic compile errors by adding retries; correct the source or build configuration.
+# 0230: Retries are appropriate only for transient network failures, service throttling or temporary download errors.
+# 0231: Keep generated build directories out of Git unless the project has a deliberate reason to version them.
+# 0232: Inspect the artifact inventory before distributing the combined ZIP.
+# 0233: Use SHA-256 checksums to detect corruption after transferring build artifacts.
+# 0234: Test the Windows executable on Windows and check its dependent DLLs.
+# 0235: Test the Linux executable on a compatible Linux distribution and inspect dynamic dependencies.
+# 0236: Test the macOS application on both Apple Silicon and Intel if both architectures are advertised.
+# 0237: Test Android libraries on the ABIs that the application actually packages.
+# 0238: Test the iOS framework by importing it into a small consumer Xcode project.
+# 0239: Keep the Android minimum API level consistent with the app's manifest and native dependencies.
+# 0240: Keep the iOS deployment target consistent between the framework and consuming application.
+# 0241: Use a real Xcode scheme name in the archive/export step when IPA packaging is added.
+# 0242: Add ios/ExportOptions.plist only after choosing the correct Apple distribution method.
+# 0243: Use a release tag and versioned artifact name for stable public builds.
+# 0244: Review third-party GitHub Actions updates before changing pinned major versions.
+# 0245: The workflow's verbose build commands are intentionally useful when diagnosing compiler errors.
+# 0246: The build summary reports individual platform statuses even when the aggregate ZIP cannot be made.
+# 0247: Check the first compiler error in the job log; the last Ninja failure is usually only a summary.
+# 0248: Keep CMake target names synchronized with the target names used by each workflow job.
+# 0249: A native Android shared library is not an installable APK; APK output comes from Gradle packaging.
+# 0250: An iOS XCFramework is a library bundle and is not an installable IPA application.
+# 0251: A signed IPA needs an Xcode application target, bundle identifier, team ID and provisioning profile.
+# 0252: Do not store signing certificates, passwords or provisioning profiles in source control.
+# 0253: The Android NDK toolchain must be used for Android builds; desktop SDL libraries are not Android libraries.
