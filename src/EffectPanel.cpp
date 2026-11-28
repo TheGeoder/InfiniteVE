@@ -1,9 +1,9 @@
+#include "EffectPanel.hpp"
 #include <iostream>
 #include <string>
 #include <vector>
 #include <map>
 #include <memory>
-#include <EffectPanel.hpp>
 
 class EffectParameter {
 public:
